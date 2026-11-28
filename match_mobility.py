@@ -59,10 +59,17 @@ COLUMNS = dict(
     timestamp="timestamp",                      # time of the point: datetime, or a number (TIMESTAMP_UNIT)
     longitude="longitude",                      # WGS84 degrees
     latitude="latitude",
-    horizontal_accuracy="horizontal_accuracy",  # metres
+    horizontal_accuracy="horizontal_accuracy",  # metres (ACCURACY = "horizontal_accuracy")
+    location_method="location_method",          # gps / fused / wifi / cell (ACCURACY = "gps")
     date="date",                                # calendar day of the point; if missing (or None): from timestamp
 )
 TIMESTAMP_UNIT = "s"   # when timestamp is a number: "s", "ms", "us" or "ns" since 1970-01-01 (UTC)
+
+# Which points count as accurate (--accuracy):
+#   "horizontal_accuracy"  horizontal_accuracy <= the limits below (as for Copenhagen)
+#   "gps"                  location_method == "gps", for data without an accuracy column; it stands in
+#                          for both limits below
+ACCURACY = "horizontal_accuracy"
 
 # --------------------------------------------------------------------------
 # Settings: as for Copenhagen; keep them
@@ -93,7 +100,8 @@ COUNTS_NAME = "street_counts.csv"
 SUMMARY_NAME = "summary.json"
 PARTS_NAME = "match_parts"
 
-COLS = ["aid", "timestamp", "longitude", "latitude", "horizontal_accuracy"]
+ACCURACY_COLUMN = {"horizontal_accuracy": "horizontal_accuracy", "gps": "location_method"}
+COLS = ["aid", "timestamp", "longitude", "latitude", ACCURACY_COLUMN[ACCURACY]]
 NO_STOPS = "No stop events found"   # Infostop's error for a device without a single stay
 SECONDS = {"s": 1, "ms": 1e3, "us": 1e6, "ns": 1e9}
 
@@ -103,9 +111,29 @@ assert horizontal_accuracy_hard <= horizontal_accuracy_N
 assert TIMESTAMP_UNIT in SECONDS
 
 
+def configure(accuracy=None, aid=None):
+    """Set ACCURACY and the device id column; run in the main process and in every worker."""
+    global ACCURACY, COLS
+    if accuracy is not None:
+        if accuracy not in ACCURACY_COLUMN:
+            raise SystemExit(f"--accuracy must be one of {', '.join(ACCURACY_COLUMN)}")
+        ACCURACY = accuracy
+    if aid is not None:
+        COLUMNS["aid"] = aid
+    COLS = ["aid", "timestamp", "longitude", "latitude", ACCURACY_COLUMN[ACCURACY]]
+
+
+def accurate(limit):
+    """The points that count as accurate: within limit metres, or gps fixes (ACCURACY = "gps")."""
+    if ACCURACY == "gps":
+        return pl.col("location_method") == "gps"
+    return pl.col("horizontal_accuracy") <= limit
+
+
 def settings(net):
     """Everything a part file depends on besides its devices; a part made otherwise is redone."""
-    return (f"accN{horizontal_accuracy_N}_hard{horizontal_accuracy_hard}_minP{min_points}_span{min_span}"
+    acc = "accGPS" if ACCURACY == "gps" else f"accN{horizontal_accuracy_N}_hard{horizontal_accuracy_hard}"
+    return (f"{acc}_minP{min_points}_span{min_span}"
             f"_d{tree_max_distance}_grid{GRID_SNAP}_r2{INFOSTOP['r2']}_min{INFOSTOP['min_size']}"
             f"_crs{net.crs.to_epsg()}_unit{TIMESTAMP_UNIT}_streets{len(net)}")
 
@@ -131,8 +159,10 @@ def scan(dst):
     """The parquet dataset with the columns renamed to COLS (+ date), and date added if missing."""
     lf = pl.scan_parquet(f"{dst}/**/*.parquet", hive_partitioning=True)
     have = lf.collect_schema().names()
-    # date is optional: without it, the day is taken from timestamp
-    want = {ours: theirs for ours, theirs in COLUMNS.items() if theirs and (ours != "date" or theirs in have)}
+    # date is optional: without it, the day is taken from timestamp; only ACCURACY's column is needed
+    unused = set(ACCURACY_COLUMN.values()) - {ACCURACY_COLUMN[ACCURACY]}
+    want = {ours: theirs for ours, theirs in COLUMNS.items()
+            if theirs and ours not in unused and (ours != "date" or theirs in have)}
     missing = [theirs for theirs in want.values() if theirs not in have]
     if missing:
         raise SystemExit(f"{dst}: no column {', '.join(missing)} (found: {', '.join(have)}); "
@@ -226,7 +256,8 @@ def part_done(path, aids, setting):
 _W = {}
 
 
-def init_worker(dst, net_path):
+def init_worker(dst, net_path, accuracy=None, aid=None):
+    configure(accuracy, aid)
     from shapely import STRtree
     from pyproj import Transformer
     from infostop import Infostop
@@ -284,7 +315,7 @@ def process_batch(job):
     b, aids, part, setting = job
     df = collect_streaming(
         _W["lf"].select(COLS)
-          .filter(pl.col("horizontal_accuracy") <= horizontal_accuracy_hard)
+          .filter(accurate(horizontal_accuracy_hard))
           .filter(pl.col("aid").is_in(aids))
           .sort(["aid", "timestamp"])
     )
@@ -329,7 +360,7 @@ def eligible_devices(dst, net):
     lon0, lat0, lon1, lat1 = (float(v) for v in net.to_crs(4326).total_bounds)
     lon0, lat0, lon1, lat1 = lon0 - BBOX_PAD_DEG, lat0 - BBOX_PAD_DEG, lon1 + BBOX_PAD_DEG, lat1 + BBOX_PAD_DEG
     devices = (
-        scan(dst).filter(pl.col("horizontal_accuracy") <= horizontal_accuracy_N)
+        scan(dst).filter(accurate(horizontal_accuracy_N))
           .group_by("aid")
           .agg(
               pl.len().alias("len"),
@@ -378,7 +409,7 @@ def run_city(city, dst, args):
             os.environ[var] = "1"
         ctx = mp.get_context("spawn")   # polars is not fork-safe
         n_no_stops = 0
-        with ctx.Pool(args.processes, initializer=init_worker, initargs=(dst, net_path)) as pool:
+        with ctx.Pool(args.processes, initializer=init_worker, initargs=(dst, net_path, ACCURACY, COLUMNS["aid"])) as pool:
             bar = tqdm(total=sum(len(j[1]) for j in jobs), unit="dev", smoothing=0.05)
             for n_dev, no_stops, _, errors in pool.imap_unordered(process_batch, jobs):
                 n_no_stops += no_stops
@@ -415,7 +446,7 @@ def run_city(city, dst, args):
         devices_never_within_tree_max_distance=n_unmatched, devices_without_stops=n_no_stops,
         devices_with_errors=n_errors,
         stop_rows=len(stop_idx), move_rows=len(move_idx),
-        test_run=args.max_devices is not None, settings=setting,
+        test_run=args.max_devices is not None, accuracy=ACCURACY, settings=setting,
     )
     with open(os.path.join(out_dir, SUMMARY_NAME), "w") as f:
         json.dump(summary, f, indent=2)
@@ -434,7 +465,11 @@ def main():
     ap.add_argument("--max-devices", type=int, default=None, help="first N devices only (a test)")
     ap.add_argument("--streets-dir", default=STREETS_DIR)
     ap.add_argument("--out-dir", default=OUT_DIR)
+    ap.add_argument("--accuracy", default=ACCURACY, choices=sorted(ACCURACY_COLUMN),
+                    help="which points count as accurate (see ACCURACY)")
+    ap.add_argument("--aid-column", default=None, help="name of the device id column (default: COLUMNS['aid'])")
     args = ap.parse_args()
+    configure(args.accuracy, args.aid_column)
 
     if not os.path.isdir(args.dst):
         raise SystemExit(f"Not a folder: {args.dst}")
